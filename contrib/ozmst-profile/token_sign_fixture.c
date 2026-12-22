@@ -16,11 +16,32 @@ extern int crypto_ozmst286_alg2_verify(void *, const unsigned char *, const unsi
 static CK_FUNCTION_LIST functions;
 static void *domain;
 static unsigned char scalar[32] = { [31] = 3 };
-static int initialized, opened, logged_in, active;
+static int initialized, opened, logged_in, active, find_active, find_pending;
+
+#ifdef OZMST_TOKEN_MODULE
+static int decode(const char *s, unsigned char *out);
+static int module_domain(void) {
+    static const char *hex[] = {
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd97",
+        "c2173f1513981673af4892c23035a27ce25e2013bf95aa33b22c656f277e7335",
+        "295f9bae7428ed9ccc20e7c359a9d41a22fccd9108e17bf7ba9337a6f8ae9513",
+        "400000000000000000000000000000000fd8cddfc87b6635c115af556c360c67",
+        "91e38443a5e82c0d880923425712b2bb658b9196932e02c78b2582fe742daa28",
+        "32879423ab1a0375895786c4bb46e9565fde0b5344766740af268adb32322e5c"
+    };
+    unsigned char v[6][32];
+    for (int i=0; i<6; i++) if (!decode(hex[i],v[i])) return 0;
+    domain=crypto_ozmst286_alg2_domain_new(v[0],v[1],v[2],v[3],4,v[4],v[5]);
+    return domain != NULL;
+}
+#endif
 
 static CK_RV initialize(CK_VOID_PTR args) {
     (void)args;
     if (initialized) return CKR_CRYPTOKI_ALREADY_INITIALIZED;
+#ifdef OZMST_TOKEN_MODULE
+    if (!module_domain()) return CKR_DEVICE_ERROR;
+#endif
     if (!domain) return CKR_DEVICE_ERROR;
     initialized = 1;
     return CKR_OK;
@@ -28,7 +49,10 @@ static CK_RV initialize(CK_VOID_PTR args) {
 static CK_RV finalize(CK_VOID_PTR args) {
     if (args) return CKR_ARGUMENTS_BAD;
     if (!initialized) return CKR_CRYPTOKI_NOT_INITIALIZED;
-    initialized = opened = logged_in = active = 0;
+    initialized = opened = logged_in = active = find_active = find_pending = 0;
+#ifdef OZMST_TOKEN_MODULE
+    crypto_ozmst286_alg2_domain_free(domain); domain=NULL;
+#endif
     return CKR_OK;
 }
 static CK_RV slots(CK_BBOOL present, CK_SLOT_ID *list, CK_ULONG *count) {
@@ -58,7 +82,7 @@ static CK_RV open_session(CK_SLOT_ID slot, CK_FLAGS flags, CK_VOID_PTR app, CK_N
 }
 static CK_RV close_session(CK_SESSION_HANDLE session) {
     if (!opened || session != 1) return CKR_SESSION_HANDLE_INVALID;
-    opened=logged_in=active=0; return CKR_OK;
+    opened=logged_in=active=find_active=find_pending=0; return CKR_OK;
 }
 static CK_RV login(CK_SESSION_HANDLE session, CK_USER_TYPE user, CK_UTF8CHAR *pin, CK_ULONG length) {
     if (!opened || session != 1) return CKR_SESSION_HANDLE_INVALID;
@@ -70,7 +94,81 @@ static CK_RV login(CK_SESSION_HANDLE session, CK_USER_TYPE user, CK_UTF8CHAR *pi
 static CK_RV logout(CK_SESSION_HANDLE session) {
     if (!opened || session != 1) return CKR_SESSION_HANDLE_INVALID;
     if (!logged_in) return CKR_USER_NOT_LOGGED_IN;
-    logged_in=active=0; return CKR_OK;
+    logged_in=active=find_active=find_pending=0; return CKR_OK;
+}
+static CK_RV find_init(CK_SESSION_HANDLE session, CK_ATTRIBUTE *attrs, CK_ULONG count) {
+    if (!opened || session != 1) return CKR_SESSION_HANDLE_INVALID;
+    if (find_active) return CKR_OPERATION_ACTIVE;
+    if (count && !attrs) return CKR_ARGUMENTS_BAD;
+    find_pending=logged_in;
+    for (CK_ULONG i=0;i<count;i++) {
+        CK_OBJECT_CLASS kind=CKO_PRIVATE_KEY;
+        CK_BYTE id=1;
+        const char label[]="Public synthetic signing key";
+        const void *value=NULL;
+        CK_ULONG length=0;
+        switch (attrs[i].type) {
+            case CKA_CLASS: value=&kind; length=sizeof(kind); break;
+            case CKA_ID: value=&id; length=sizeof(id); break;
+            case CKA_LABEL: value=label; length=sizeof(label)-1; break;
+            default: break;
+        }
+        if (!value || attrs[i].ulValueLen!=length || !attrs[i].pValue ||
+            memcmp(attrs[i].pValue,value,length)!=0) find_pending=0;
+    }
+    find_active=1;
+    return CKR_OK;
+}
+static CK_RV find_objects(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE *objects, CK_ULONG max, CK_ULONG *count) {
+    if (!opened || session!=1) return CKR_SESSION_HANDLE_INVALID;
+    if (!find_active) return CKR_OPERATION_NOT_INITIALIZED;
+    if (!count || (max && !objects)) return CKR_ARGUMENTS_BAD;
+    *count=0;
+    if (max && find_pending) {objects[0]=1;*count=1;find_pending=0;}
+    return CKR_OK;
+}
+static CK_RV find_final(CK_SESSION_HANDLE session) {
+    if (!opened || session!=1) return CKR_SESSION_HANDLE_INVALID;
+    if (!find_active) return CKR_OPERATION_NOT_INITIALIZED;
+    find_active=find_pending=0;
+    return CKR_OK;
+}
+static CK_RV attributes(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE object, CK_ATTRIBUTE *attrs, CK_ULONG count) {
+    CK_RV status=CKR_OK;
+    if (!opened || session!=1) return CKR_SESSION_HANDLE_INVALID;
+    if (object!=1 || !logged_in) return CKR_OBJECT_HANDLE_INVALID;
+    if (count && !attrs) return CKR_ARGUMENTS_BAD;
+    for (CK_ULONG i=0;i<count;i++) {
+        CK_OBJECT_CLASS kind=CKO_PRIVATE_KEY;
+        CK_KEY_TYPE key_type=CKK_VENDOR_DEFINED|0x4f5a;
+        CK_BBOOL yes=CK_TRUE,no=CK_FALSE;
+        CK_BYTE id=1;
+        const char label[]="Public synthetic signing key";
+        const void *value=NULL;
+        CK_ULONG length=0;
+        switch (attrs[i].type) {
+            case CKA_CLASS: value=&kind;length=sizeof(kind);break;
+            case CKA_KEY_TYPE: value=&key_type;length=sizeof(key_type);break;
+            case CKA_ID: value=&id;length=sizeof(id);break;
+            case CKA_LABEL: value=label;length=sizeof(label)-1;break;
+            case CKA_SIGN: case CKA_PRIVATE: case CKA_SENSITIVE: value=&yes;length=sizeof(yes);break;
+            case CKA_EXTRACTABLE: value=&no;length=sizeof(no);break;
+            case CKA_VALUE:
+                attrs[i].ulValueLen=CK_UNAVAILABLE_INFORMATION;status=CKR_ATTRIBUTE_SENSITIVE;continue;
+            default:
+                attrs[i].ulValueLen=CK_UNAVAILABLE_INFORMATION;
+                if(status!=CKR_ATTRIBUTE_SENSITIVE)status=CKR_ATTRIBUTE_TYPE_INVALID;
+                continue;
+        }
+        if (!attrs[i].pValue) {attrs[i].ulValueLen=length;continue;}
+        if (attrs[i].ulValueLen<length) {
+            attrs[i].ulValueLen=CK_UNAVAILABLE_INFORMATION;
+            if(status==CKR_OK)status=CKR_BUFFER_TOO_SMALL;
+            continue;
+        }
+        memcpy(attrs[i].pValue,value,length);attrs[i].ulValueLen=length;
+    }
+    return status;
 }
 static CK_RV sign_init(CK_SESSION_HANDLE session, CK_MECHANISM *mechanism, CK_OBJECT_HANDLE key) {
     if (!opened || session != 1) return CKR_SESSION_HANDLE_INVALID;
@@ -97,6 +195,8 @@ CK_SPEC CK_RV C_GetFunctionList(CK_FUNCTION_LIST **value) {
     functions.C_GetFunctionList=C_GetFunctionList; functions.C_GetSlotList=slots;
     functions.C_GetMechanismList=mechanisms; functions.C_OpenSession=open_session;
     functions.C_CloseSession=close_session; functions.C_Login=login; functions.C_Logout=logout;
+    functions.C_FindObjectsInit=find_init; functions.C_FindObjects=find_objects; functions.C_FindObjectsFinal=find_final;
+    functions.C_GetAttributeValue=attributes;
     functions.C_SignInit=sign_init; functions.C_Sign=sign_digest;
     *value=&functions; return CKR_OK;
 }
@@ -109,6 +209,7 @@ static int decode(const char *s, unsigned char *out) {
     }
     return 1;
 }
+#ifndef OZMST_TOKEN_MODULE
 #define CHECK(call,expected) do { CK_RV result=(call); if(result!=(expected)) { fprintf(stderr,"%s: %lx\n",#call,(unsigned long)result); return 1; } } while(0)
 int main(int argc, char **argv) {
     /* Read one explicitly identified public TC26-A vector. */
@@ -154,3 +255,4 @@ int main(int argc, char **argv) {
     puts("Synthetic PKCS#11 raw signing lifecycle passed");
     return 0;
 }
+#endif
