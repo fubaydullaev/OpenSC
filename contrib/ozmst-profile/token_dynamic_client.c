@@ -83,6 +83,17 @@ static CK_RV select_signer(CK_FUNCTION_LIST *api, CK_MECHANISM_TYPE type, CK_SLO
     }
     return CKR_BUFFER_TOO_SMALL;
 }
+/* Compare to the public fixture point independently pinned by the caller. */
+static CK_RV check_identity(CK_FUNCTION_LIST *api, CK_SESSION_HANDLE session,
+                            CK_OBJECT_HANDLE key, const unsigned char expected[64]) {
+    CK_BYTE point[64];
+    CK_ATTRIBUTE attr={CKA_VENDOR_DEFINED|0x4f5a,point,sizeof(point)};
+    CK_RV rv=api->C_GetAttributeValue(session,key,&attr,1);
+    if(rv!=CKR_OK)return rv;
+    if(attr.ulValueLen!=sizeof(point) || memcmp(point,expected,sizeof(point)))return CKR_KEY_HANDLE_INVALID;
+    return CKR_OK;
+}
+
 int main(int argc,char **argv) {
     if(argc!=3)return 1;
     HMODULE module=LoadLibraryA(argv[1]);
@@ -109,6 +120,8 @@ int main(int argc,char **argv) {
     CK_MECHANISM mech={CKM_VENDOR_DEFINED|0x4f5a,NULL,0};
     typedef CK_RV (*presence_fn)(CK_BBOOL);
     presence_fn presence=(presence_fn)GetProcAddress(module,"OzmstFixturePresent");
+    presence_fn replace=(presence_fn)GetProcAddress(module,"OzmstFixtureReplace");
+    if(!crypto_ozmst286_alg2_public(domain,scalar,public_key))return 1;
     CHECK(get_list(&api),CKR_OK);
     for(int cycle=0;cycle<2;cycle++){
         CHECK(api->C_Initialize(NULL),CKR_OK);
@@ -128,9 +141,26 @@ int main(int argc,char **argv) {
         CK_ATTRIBUTE filter[]={{CKA_CLASS,&kind,sizeof(kind)},{CKA_ID,&id,sizeof(id)}};
         CK_OBJECT_HANDLE key=0; CK_ULONG found=0;
         CHECK(api->C_FindObjectsInit(session,filter,2),CKR_OK);
+        if(presence) {
+            CK_SESSION_HANDLE searching=session;
+            CK_OBJECT_HANDLE untouched=0;
+            CK_ULONG count=0;
+            CHECK(presence(CK_FALSE),CKR_OK);
+            CHECK(api->C_FindObjects(searching,&untouched,1,&count),CKR_DEVICE_REMOVED);
+            if(untouched || count)return 1;
+            CHECK(presence(CK_TRUE),CKR_OK);
+            CHECK(select_signer(api,mech.mechanism,&slot),CKR_OK);
+            CHECK(api->C_OpenSession(slot,CKF_SERIAL_SESSION,NULL,NULL,&session),CKR_OK);
+            CHECK(api->C_FindObjectsFinal(searching),CKR_SESSION_HANDLE_INVALID);
+            CHECK(api->C_Login(session,CKU_USER,(CK_UTF8CHAR *)"1234",4),CKR_OK);
+            CHECK(api->C_FindObjects(session,&key,1,&found),CKR_OPERATION_NOT_INITIALIZED);
+            CHECK(api->C_FindObjectsInit(session,filter,2),CKR_OK);
+            puts("Discarded interrupted discovery");
+        }
         CHECK(api->C_FindObjects(session,&key,1,&found),CKR_OK);
         if(found!=1)return 1;
         CHECK(api->C_FindObjectsFinal(session),CKR_OK);
+        CHECK(check_identity(api,session,key,public_key),CKR_OK);
         CK_BBOOL exportable=CK_TRUE;
         CK_ATTRIBUTE attrs[]={{CKA_EXTRACTABLE,&exportable,sizeof(exportable)},{CKA_VALUE,NULL,0}};
         CHECK(api->C_GetAttributeValue(session,key,attrs,2),CKR_ATTRIBUTE_SENSITIVE);
@@ -148,6 +178,7 @@ int main(int argc,char **argv) {
             if(memcmp(signature,untouched,sizeof(signature)) || size!=64)return 1;
             CHECK(select_signer(api,mech.mechanism,&slot),CKR_TOKEN_NOT_PRESENT);
             CHECK(api->C_OpenSession(slot,CKF_SERIAL_SESSION,NULL,NULL,&session),CKR_TOKEN_NOT_PRESENT);
+            if(replace)CHECK(replace(CK_TRUE),CKR_OK);
             CHECK(presence(CK_TRUE),CKR_OK);
             CHECK(select_signer(api,mech.mechanism,&slot),CKR_OK);
             CHECK(api->C_OpenSession(slot,CKF_SERIAL_SESSION,NULL,NULL,&session),CKR_OK);
@@ -161,6 +192,24 @@ int main(int argc,char **argv) {
             CHECK(api->C_FindObjects(session,&key,1,&found),CKR_OK);
             CHECK(api->C_FindObjectsFinal(session),CKR_OK);
             if(found!=1 || key==old_key)return 1;
+            if(replace) {
+                CHECK(check_identity(api,session,key,public_key),CKR_KEY_HANDLE_INVALID);
+                CHECK(api->C_Sign(session,v[10],32,signature,&size),CKR_OPERATION_NOT_INITIALIZED);
+                CHECK(api->C_Logout(session),CKR_OK);
+                CHECK(api->C_CloseSession(session),CKR_OK);
+                puts("Rejected replacement with identical object ID");
+                CHECK(presence(CK_FALSE),CKR_OK);
+                CHECK(replace(CK_FALSE),CKR_OK);
+                CHECK(presence(CK_TRUE),CKR_OK);
+                CHECK(select_signer(api,mech.mechanism,&slot),CKR_OK);
+                CHECK(api->C_OpenSession(slot,CKF_SERIAL_SESSION,NULL,NULL,&session),CKR_OK);
+                CHECK(api->C_Login(session,CKU_USER,(CK_UTF8CHAR *)"1234",4),CKR_OK);
+                CHECK(api->C_FindObjectsInit(session,filter,2),CKR_OK);
+                CHECK(api->C_FindObjects(session,&key,1,&found),CKR_OK);
+                CHECK(api->C_FindObjectsFinal(session),CKR_OK);
+                if(found!=1)return 1;
+            }
+            CHECK(check_identity(api,session,key,public_key),CKR_OK);
             CHECK(api->C_SignInit(session,&mech,key),CKR_OK);
             CHECK(api->C_Sign(session,v[10],32,NULL,&size),CKR_OK);
             if(size!=64)return 1;
@@ -169,8 +218,18 @@ int main(int argc,char **argv) {
         size=1;
         CHECK(api->C_Sign(session,v[10],32,signature,&size),CKR_BUFFER_TOO_SMALL);
         CHECK(api->C_Sign(session,v[10],32,signature,&size),CKR_OK);
-        if(!crypto_ozmst286_alg2_public(domain,scalar,public_key) ||
-           !crypto_ozmst286_alg2_verify(domain,v[10],public_key,signature))return 1;
+        if(GetProcAddress(module,"OzmstFixtureWrongSigner")) {
+            unsigned char alternate[32] = { [31] = 4 }, other[64];
+            if(crypto_ozmst286_alg2_verify(domain,v[10],public_key,signature)!=0 ||
+               crypto_ozmst286_alg2_public(domain,alternate,other)!=1 ||
+               crypto_ozmst286_alg2_verify(domain,v[10],other,signature)!=1)return 1;
+            puts("Discarded mismatched signature before output");
+            CHECK(api->C_Sign(session,v[10],32,signature,&size),CKR_OPERATION_NOT_INITIALIZED);
+            CHECK(check_identity(api,session,key,public_key),CKR_OK);
+            CHECK(api->C_SignInit(session,&mech,key),CKR_OK);
+            CHECK(api->C_Sign(session,v[10],32,signature,&size),CKR_OK);
+        }
+        if(size!=64 || crypto_ozmst286_alg2_verify(domain,v[10],public_key,signature)!=1)return 1;
         printf("signature="); for(int i=0;i<64;i++)printf("%02x",signature[i]); puts("");
         CHECK(api->C_Sign(session,v[10],32,signature,&size),CKR_OPERATION_NOT_INITIALIZED);
         CHECK(api->C_Logout(session),CKR_OK);

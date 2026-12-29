@@ -14,6 +14,9 @@ extern int crypto_ozmst286_alg2_verify(void *, const unsigned char *, const unsi
 
 #define TEST_MECHANISM (CKM_VENDOR_DEFINED | 0x4f5a)
 static CK_FUNCTION_LIST functions;
+#ifdef OZMST_WRONG_SIGNER
+static int wrong_signer;
+#endif
 static CK_SESSION_HANDLE current_session;
 static CK_OBJECT_HANDLE current_key;
 static void *domain;
@@ -43,6 +46,15 @@ static int module_domain(void) {
 
 #ifdef OZMST_REMOVAL
 static int absent;
+#ifdef OZMST_REPLACEMENT
+/* Swap only while disconnected. Both test objects have CKA_ID 1. */
+__declspec(dllexport) CK_RV OzmstFixtureReplace(CK_BBOOL other) {
+    if (!initialized) return CKR_CRYPTOKI_NOT_INITIALIZED;
+    if (!absent) return CKR_OPERATION_ACTIVE;
+    scalar[31]=other ? 4 : 3;
+    return CKR_OK;
+}
+#endif
 __declspec(dllexport) CK_RV OzmstFixturePresent(CK_BBOOL present) {
     if (!initialized) return CKR_CRYPTOKI_NOT_INITIALIZED;
     if (!present) {
@@ -66,6 +78,10 @@ static CK_RV initialize(CK_VOID_PTR args) {
 #endif
 #ifdef OZMST_REMOVAL
     absent=0;
+    scalar[31]=3;
+#endif
+#ifdef OZMST_WRONG_SIGNER
+    wrong_signer=1;
 #endif
     initialized = 1;
     return CKR_OK;
@@ -81,6 +97,9 @@ static CK_RV finalize(CK_VOID_PTR args) {
 }
 #ifdef OZMST_TOKEN_MODULE
 __declspec(dllexport) void OzmstSyntheticToken(void) {}
+#ifdef OZMST_WRONG_SIGNER
+__declspec(dllexport) void OzmstFixtureWrongSigner(void) {}
+#endif
 #endif
 
 #ifdef OZMST_MULTI_SLOT
@@ -222,6 +241,9 @@ static CK_RV find_init(CK_SESSION_HANDLE session, CK_ATTRIBUTE *attrs, CK_ULONG 
     return CKR_OK;
 }
 static CK_RV find_objects(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE *objects, CK_ULONG max, CK_ULONG *count) {
+#ifdef OZMST_REMOVAL
+    if (absent && session == current_session) return CKR_DEVICE_REMOVED;
+#endif
     if (!opened || session!=current_session) return CKR_SESSION_HANDLE_INVALID;
     if (!find_active) return CKR_OPERATION_NOT_INITIALIZED;
     if (!count || (max && !objects)) return CKR_ARGUMENTS_BAD;
@@ -242,6 +264,7 @@ static CK_RV attributes(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE object, CK_A
     if (count && !attrs) return CKR_ARGUMENTS_BAD;
     for (CK_ULONG i=0;i<count;i++) {
         CK_OBJECT_CLASS kind=CKO_PRIVATE_KEY;
+        CK_BYTE point[64];
         CK_KEY_TYPE key_type=CKK_VENDOR_DEFINED|0x4f5a;
         CK_BBOOL yes=CK_TRUE,no=CK_FALSE;
         CK_BYTE id=1;
@@ -250,6 +273,10 @@ static CK_RV attributes(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE object, CK_A
         CK_ULONG length=0;
         switch (attrs[i].type) {
             case CKA_CLASS: value=&kind;length=sizeof(kind);break;
+            /* Fixture-only uncompressed X || Y, not an assigned vendor attribute. */
+            case CKA_VENDOR_DEFINED|0x4f5a:
+                if (crypto_ozmst286_alg2_public(domain,scalar,point)!=1) return CKR_DEVICE_ERROR;
+                value=point;length=sizeof(point);break;
             case CKA_KEY_TYPE: value=&key_type;length=sizeof(key_type);break;
             case CKA_ID: value=&id;length=sizeof(id);break;
             case CKA_LABEL: value=label;length=sizeof(label)-1;break;
@@ -291,6 +318,14 @@ static CK_RV sign_digest(CK_SESSION_HANDLE session, CK_BYTE *digest, CK_ULONG le
     if (!signature) { *size=64; return CKR_OK; }
     if (*size < 64) { *size=64; return CKR_BUFFER_TOO_SMALL; }
     active=0; *size=64;
+#ifdef OZMST_WRONG_SIGNER
+    /* Negative control: stale metadata and a different synthetic signer. */
+    if (wrong_signer) {
+        unsigned char alternate[32] = { [31] = 4 };
+        wrong_signer=0;
+        return crypto_ozmst286_alg2_sign(domain,digest,alternate,signature)==1 ? CKR_OK : CKR_DEVICE_ERROR;
+    }
+#endif
     return crypto_ozmst286_alg2_sign(domain,digest,scalar,signature)==1 ? CKR_OK : CKR_DEVICE_ERROR;
 }
 CK_SPEC CK_RV C_GetFunctionList(CK_FUNCTION_LIST **value) {

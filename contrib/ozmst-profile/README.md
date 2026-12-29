@@ -452,7 +452,7 @@ and does not authenticate arbitrary DLLs.
 
 Slot and mechanism enumeration allow four attempts for list growth.
 The client checks signing capability and requires exactly one matching
-slot before opening a session. The eight cases cover one token, changing
+slot before opening a session. The ten cases cover one token, changing
 slot count with unrelated and unavailable devices, two signers, verify-only
 mechanisms, no slots, persistent churn and a device failure after a match.
 Successful cases verify two signatures each independently. These fixtures
@@ -464,3 +464,18 @@ without writing a signature. After reinsertion the old session and key
 handles fail, login is required again and no prior signing operation is
 active. Each of two cycles discovers the key again and verifies the new
 signature independently. Only the synthetic module exposes the hook.
+
+The removal fixtures interrupt discovery before the first object is
+returned. Recovery requires a new search on a new authenticated session.
+The replacement case keeps the class, ID and label identical while
+changing the public point. The client rejects the replacement before
+signing and starts a fresh operation only after the original key returns.
+The vendor attribute used here contains a test-only 64-byte X || Y point.
+
+A separate wrong-signer module advertises the expected point but signs
+with a second public test scalar. The client checks that signature against
+both points and discards it before emitting output. A separate synthetic
+operation then exercises recovery. The Python checker requires both
+cycles and independently verifies every emitted signature. These hooks
+are specific to this test harness. Do not retry real signing requests
+automatically after an identity mismatch.
