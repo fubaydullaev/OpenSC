@@ -2,6 +2,8 @@
 #include "pkcs11/pkcs11.h"
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 typedef CK_RV (*get_list_fn)(CK_FUNCTION_LIST **);
 extern void *crypto_ozmst286_alg2_domain_new(const unsigned char *,const unsigned char *,const unsigned char *,
@@ -19,10 +21,78 @@ static int decode(const char *s,unsigned char *out) {
     }
     return 1;
 }
+static CK_RV supports_signing(CK_FUNCTION_LIST *api, CK_SLOT_ID slot, CK_MECHANISM_TYPE type) {
+    for(unsigned int attempt = 0; attempt < 4; ++attempt) {
+        CK_ULONG count = 0;
+        CK_RV rv = api->C_GetMechanismList(slot, NULL, &count);
+        if(rv != CKR_OK) return rv;
+        if(count == 0) return CKR_MECHANISM_INVALID;
+        if(count > SIZE_MAX / sizeof(CK_MECHANISM_TYPE)) return CKR_HOST_MEMORY;
+        CK_MECHANISM_TYPE *types = calloc(count, sizeof(*types));
+        if(!types) return CKR_HOST_MEMORY;
+        rv = api->C_GetMechanismList(slot, types, &count);
+        if(rv == CKR_OK) {
+            rv = CKR_MECHANISM_INVALID;
+            for(CK_ULONG i = 0; i < count; ++i) {
+                if(types[i] == type) {
+                    CK_MECHANISM_INFO info;
+                    rv = api->C_GetMechanismInfo(slot, type, &info);
+                    if(rv == CKR_OK && !(info.flags & CKF_SIGN)) rv = CKR_MECHANISM_INVALID;
+                    break;
+                }
+            }
+        }
+        free(types);
+        if(rv != CKR_BUFFER_TOO_SMALL) return rv;
+    }
+    return CKR_BUFFER_TOO_SMALL;
+}
+
+/* Select a unique signer before opening any session, even if slots change. */
+static CK_RV select_signer(CK_FUNCTION_LIST *api, CK_MECHANISM_TYPE type, CK_SLOT_ID *selected) {
+    for(unsigned int attempt = 0; attempt < 4; ++attempt) {
+        CK_ULONG count = 0;
+        CK_RV rv = api->C_GetSlotList(CK_TRUE, NULL, &count);
+        if(rv != CKR_OK) return rv;
+        if(count == 0) return CKR_TOKEN_NOT_PRESENT;
+        if(count > SIZE_MAX / sizeof(CK_SLOT_ID)) return CKR_HOST_MEMORY;
+        CK_SLOT_ID *slots = calloc(count, sizeof(*slots));
+        if(!slots) return CKR_HOST_MEMORY;
+        rv = api->C_GetSlotList(CK_TRUE, slots, &count);
+        if(rv == CKR_BUFFER_TOO_SMALL) {
+            free(slots);
+            continue;
+        }
+        CK_ULONG matches = 0;
+        for(CK_ULONG i = 0; rv == CKR_OK && i < count; ++i) {
+            rv = supports_signing(api, slots[i], type);
+            if(rv == CKR_MECHANISM_INVALID || rv == CKR_TOKEN_NOT_PRESENT || rv == CKR_SLOT_ID_INVALID) {
+                rv = CKR_OK;
+                continue;
+            }
+            if(rv == CKR_OK) {
+                *selected = slots[i];
+                ++matches;
+            }
+        }
+        free(slots);
+        if(rv != CKR_OK) return rv;
+        if(matches == 0) return CKR_MECHANISM_INVALID;
+        if(matches != 1) return CKR_ARGUMENTS_BAD;
+        return CKR_OK;
+    }
+    return CKR_BUFFER_TOO_SMALL;
+}
 int main(int argc,char **argv) {
     if(argc!=3)return 1;
     HMODULE module=LoadLibraryA(argv[1]);
     if(!module){fprintf(stderr,"LoadLibrary failed: %lu\n",GetLastError());return 1;}
+    /* This program uses a public test PIN. Never send it to a vendor module. */
+    if(!GetProcAddress(module,"OzmstSyntheticToken")) {
+        fprintf(stderr,"Expected the synthetic test DLL\n");
+        FreeLibrary(module);
+        return 1;
+    }
     get_list_fn get_list=(get_list_fn)GetProcAddress(module,"C_GetFunctionList");
     if(!get_list)return 1;
     FILE *input=fopen(argv[2],"r");
@@ -36,15 +106,18 @@ int main(int argc,char **argv) {
     if(!domain)return 1;
     scalar[31]=3;
     CK_FUNCTION_LIST *api; CK_ULONG size=0; CK_SLOT_ID slot; CK_SESSION_HANDLE session;
-    CK_MECHANISM_TYPE type; CK_MECHANISM mech={CKM_VENDOR_DEFINED|0x4f5a,NULL,0};
+    CK_MECHANISM mech={CKM_VENDOR_DEFINED|0x4f5a,NULL,0};
     CHECK(get_list(&api),CKR_OK);
     for(int cycle=0;cycle<2;cycle++){
         CHECK(api->C_Initialize(NULL),CKR_OK);
-        CHECK(api->C_GetSlotList(1,NULL,&size),CKR_OK);
-        CHECK(api->C_GetSlotList(1,&slot,&size),CKR_OK);
-        CHECK(api->C_GetMechanismList(slot,NULL,&size),CKR_OK);
-        CHECK(api->C_GetMechanismList(slot,&type,&size),CKR_OK);
-        if(type!=mech.mechanism)return 1;
+        CK_RV selected = select_signer(api, mech.mechanism, &slot);
+        if(selected != CKR_OK) {
+            fprintf(stderr,"Slot selection: %lx\n",(unsigned long)selected);
+            CHECK(api->C_Finalize(NULL),CKR_OK);
+            FreeLibrary(module);
+            crypto_ozmst286_alg2_domain_free(domain);
+            return 2;
+        }
         CHECK(api->C_OpenSession(slot,CKF_SERIAL_SESSION,NULL,NULL,&session),CKR_OK);
         CHECK(api->C_SignInit(session,&mech,1),CKR_USER_NOT_LOGGED_IN);
         CHECK(api->C_Login(session,CKU_USER,(CK_UTF8CHAR *)"1234",4),CKR_OK);

@@ -439,3 +439,21 @@ build the synthetic test DLL and client:
 
 The fixture is intended solely for public test keys; it has a fixed test
 PIN and vendor mechanism, and is unsuitable as a deployed token.
+
+### Dynamic slot discovery on Windows
+
+    python -B test_token_slots.py --include OPENSC_SRC --library PATH_TO_OZMST286_DLL
+
+The test needs MinGW GCC, the OpenSC src headers and a trusted local
+synthetic companion DLL. It builds disposable fixtures in a temporary
+directory. The client requires the synthetic marker before using its test
+PIN. Use only the supplied synthetic modules. The marker is a test guard
+and does not authenticate arbitrary DLLs.
+
+Slot and mechanism enumeration allow four attempts for list growth.
+The client checks signing capability and requires exactly one matching
+slot before opening a session. The seven cases cover one token, changing
+slot count with unrelated and unavailable devices, two signers, verify-only
+mechanisms, no slots, persistent churn and a device failure after a match.
+Successful cases verify two signatures each independently. These fixtures
+provide no evidence about a vendor mechanism number or physical device.

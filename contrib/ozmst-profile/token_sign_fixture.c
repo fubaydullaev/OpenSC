@@ -16,6 +16,9 @@ extern int crypto_ozmst286_alg2_verify(void *, const unsigned char *, const unsi
 static CK_FUNCTION_LIST functions;
 static void *domain;
 static unsigned char scalar[32] = { [31] = 3 };
+#ifdef OZMST_MULTI_SLOT
+static int grew;
+#endif
 static int initialized, opened, logged_in, active, find_active, find_pending;
 
 #ifdef OZMST_TOKEN_MODULE
@@ -43,6 +46,9 @@ static CK_RV initialize(CK_VOID_PTR args) {
     if (!module_domain()) return CKR_DEVICE_ERROR;
 #endif
     if (!domain) return CKR_DEVICE_ERROR;
+#ifdef OZMST_MULTI_SLOT
+    grew=0;
+#endif
     initialized = 1;
     return CKR_OK;
 }
@@ -55,6 +61,30 @@ static CK_RV finalize(CK_VOID_PTR args) {
 #endif
     return CKR_OK;
 }
+#ifdef OZMST_TOKEN_MODULE
+__declspec(dllexport) void OzmstSyntheticToken(void) {}
+#endif
+
+#ifdef OZMST_MULTI_SLOT
+static CK_RV slots(CK_BBOOL present, CK_SLOT_ID *list, CK_ULONG *count) {
+    if (!initialized) return CKR_CRYPTOKI_NOT_INITIALIZED;
+    if (!present || !count) return CKR_ARGUMENTS_BAD;
+#ifdef OZMST_EMPTY_SLOTS
+    *count=0;
+    return CKR_OK;
+#endif
+    if (!list) { *count=grew ? 4 : 1; return CKR_OK; }
+#ifdef OZMST_UNSTABLE_SLOTS
+    ++*count;
+    return CKR_BUFFER_TOO_SMALL;
+#endif
+    grew=1;
+    if (*count < 4) { *count=4; return CKR_BUFFER_TOO_SMALL; }
+    list[0]=13; list[1]=19; list[2]=1; list[3]=27;
+    *count=4;
+    return CKR_OK;
+}
+#else
 static CK_RV slots(CK_BBOOL present, CK_SLOT_ID *list, CK_ULONG *count) {
     (void)present;
     if (!initialized) return CKR_CRYPTOKI_NOT_INITIALIZED;
@@ -63,13 +93,52 @@ static CK_RV slots(CK_BBOOL present, CK_SLOT_ID *list, CK_ULONG *count) {
     if (*count < 1) { *count=1; return CKR_BUFFER_TOO_SMALL; }
     list[0]=1; *count=1; return CKR_OK;
 }
+#endif
+
+static CK_RV mechanism_info(CK_SLOT_ID slot, CK_MECHANISM_TYPE type, CK_MECHANISM_INFO *info) {
+    if (!initialized) return CKR_CRYPTOKI_NOT_INITIALIZED;
+    if (!info) return CKR_ARGUMENTS_BAD;
+    if (type != TEST_MECHANISM) return CKR_MECHANISM_INVALID;
+    info->ulMinKeySize=info->ulMaxKeySize=256;
+    info->flags=CKF_SIGN;
+#ifdef OZMST_MULTI_SLOT
+#ifdef OZMST_DEVICE_FAILURE
+    if (slot == 27) return CKR_DEVICE_ERROR;
+#endif
+    if (slot == 13) return CKR_TOKEN_NOT_PRESENT;
+    if (slot == 19) return CKR_MECHANISM_INVALID;
+    if (slot == 27) {
+#ifndef OZMST_AMBIGUOUS
+        info->flags=CKF_VERIFY;
+#endif
+        return CKR_OK;
+    }
+#endif
+    if (slot != 1) return CKR_SLOT_ID_INVALID;
+#ifdef OZMST_VERIFY_ONLY
+    info->flags=CKF_VERIFY;
+#endif
+    return CKR_OK;
+}
 static CK_RV mechanisms(CK_SLOT_ID slot, CK_MECHANISM_TYPE *list, CK_ULONG *count) {
     if (!initialized) return CKR_CRYPTOKI_NOT_INITIALIZED;
+#ifdef OZMST_MULTI_SLOT
+    if (!count) return CKR_ARGUMENTS_BAD;
+    if (slot == 13) return CKR_TOKEN_NOT_PRESENT;
+    if (slot != 1 && slot != 19 && slot != 27) return CKR_SLOT_ID_INVALID;
+    if (!list) { *count = 2; return CKR_OK; }
+    if (*count < 2) { *count = 2; return CKR_BUFFER_TOO_SMALL; }
+    list[0] = CKM_SHA256;
+    list[1] = slot == 19 ? CKM_SHA512 : TEST_MECHANISM;
+    *count = 2;
+    return CKR_OK;
+#else
     if (slot != 1) return CKR_SLOT_ID_INVALID;
     if (!count) return CKR_ARGUMENTS_BAD;
     if (!list) { *count=1; return CKR_OK; }
     if (*count < 1) { *count=1; return CKR_BUFFER_TOO_SMALL; }
     list[0]=TEST_MECHANISM; *count=1; return CKR_OK;
+#endif
 }
 static CK_RV open_session(CK_SLOT_ID slot, CK_FLAGS flags, CK_VOID_PTR app, CK_NOTIFY notify, CK_SESSION_HANDLE *session) {
     (void)app; (void)notify;
@@ -193,6 +262,7 @@ CK_SPEC CK_RV C_GetFunctionList(CK_FUNCTION_LIST **value) {
     functions.version.major=2; functions.version.minor=40;
     functions.C_Initialize=initialize; functions.C_Finalize=finalize;
     functions.C_GetFunctionList=C_GetFunctionList; functions.C_GetSlotList=slots;
+    functions.C_GetMechanismInfo=mechanism_info;
     functions.C_GetMechanismList=mechanisms; functions.C_OpenSession=open_session;
     functions.C_CloseSession=close_session; functions.C_Login=login; functions.C_Logout=logout;
     functions.C_FindObjectsInit=find_init; functions.C_FindObjects=find_objects; functions.C_FindObjectsFinal=find_final;
