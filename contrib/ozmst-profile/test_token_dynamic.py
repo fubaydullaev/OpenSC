@@ -12,6 +12,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", type=Path, required=True)
     parser.add_argument("--module", type=Path, required=True)
+    parser.add_argument("--expect-removal", action="store_true")
     args = parser.parse_args()
     vectors = HERE / "multi-cases.vec"
     row = vectors.read_text().splitlines()[0].split("|")
@@ -22,6 +23,9 @@ def main():
     public = point_mul(3,(gx,gy),p,a)
     result = subprocess.run([str(args.client.resolve()),str(args.module.resolve()),str(vectors)],
                             check=True,capture_output=True,text=True)
+    if args.expect_removal and result.stdout.splitlines().count(
+            "Reinserted synthetic signer with fresh session and object") != 2:
+        raise ValueError("Both removal cycles must run")
     signatures = [line.removeprefix("signature=") for line in result.stdout.splitlines()
                   if line.startswith("signature=")]
     if len(signatures)!=2 or any(len(s)!=128 or not verify(curve,public,digest,int(s[:64],16),int(s[64:],16))

@@ -14,6 +14,8 @@ extern int crypto_ozmst286_alg2_verify(void *, const unsigned char *, const unsi
 
 #define TEST_MECHANISM (CKM_VENDOR_DEFINED | 0x4f5a)
 static CK_FUNCTION_LIST functions;
+static CK_SESSION_HANDLE current_session;
+static CK_OBJECT_HANDLE current_key;
 static void *domain;
 static unsigned char scalar[32] = { [31] = 3 };
 #ifdef OZMST_MULTI_SLOT
@@ -39,6 +41,19 @@ static int module_domain(void) {
 }
 #endif
 
+#ifdef OZMST_REMOVAL
+static int absent;
+__declspec(dllexport) CK_RV OzmstFixturePresent(CK_BBOOL present) {
+    if (!initialized) return CKR_CRYPTOKI_NOT_INITIALIZED;
+    if (!present) {
+        absent=1;
+        opened=logged_in=active=find_active=find_pending=0;
+    } else {
+        absent=0;
+    }
+    return CKR_OK;
+}
+#endif
 static CK_RV initialize(CK_VOID_PTR args) {
     (void)args;
     if (initialized) return CKR_CRYPTOKI_ALREADY_INITIALIZED;
@@ -48,6 +63,9 @@ static CK_RV initialize(CK_VOID_PTR args) {
     if (!domain) return CKR_DEVICE_ERROR;
 #ifdef OZMST_MULTI_SLOT
     grew=0;
+#endif
+#ifdef OZMST_REMOVAL
+    absent=0;
 #endif
     initialized = 1;
     return CKR_OK;
@@ -89,6 +107,9 @@ static CK_RV slots(CK_BBOOL present, CK_SLOT_ID *list, CK_ULONG *count) {
     (void)present;
     if (!initialized) return CKR_CRYPTOKI_NOT_INITIALIZED;
     if (!count) return CKR_ARGUMENTS_BAD;
+#ifdef OZMST_REMOVAL
+    if (present && absent) { *count=0; return CKR_OK; }
+#endif
     if (!list) { *count=1; return CKR_OK; }
     if (*count < 1) { *count=1; return CKR_BUFFER_TOO_SMALL; }
     list[0]=1; *count=1; return CKR_OK;
@@ -115,6 +136,9 @@ static CK_RV mechanism_info(CK_SLOT_ID slot, CK_MECHANISM_TYPE type, CK_MECHANIS
     }
 #endif
     if (slot != 1) return CKR_SLOT_ID_INVALID;
+#ifdef OZMST_REMOVAL
+    if (absent) return CKR_TOKEN_NOT_PRESENT;
+#endif
 #ifdef OZMST_VERIFY_ONLY
     info->flags=CKF_VERIFY;
 #endif
@@ -134,6 +158,9 @@ static CK_RV mechanisms(CK_SLOT_ID slot, CK_MECHANISM_TYPE *list, CK_ULONG *coun
     return CKR_OK;
 #else
     if (slot != 1) return CKR_SLOT_ID_INVALID;
+#ifdef OZMST_REMOVAL
+    if (absent) return CKR_TOKEN_NOT_PRESENT;
+#endif
     if (!count) return CKR_ARGUMENTS_BAD;
     if (!list) { *count=1; return CKR_OK; }
     if (*count < 1) { *count=1; return CKR_BUFFER_TOO_SMALL; }
@@ -144,29 +171,35 @@ static CK_RV open_session(CK_SLOT_ID slot, CK_FLAGS flags, CK_VOID_PTR app, CK_N
     (void)app; (void)notify;
     if (!initialized) return CKR_CRYPTOKI_NOT_INITIALIZED;
     if (slot != 1) return CKR_SLOT_ID_INVALID;
+#ifdef OZMST_REMOVAL
+    if (absent) return CKR_TOKEN_NOT_PRESENT;
+#endif
     if (!(flags & CKF_SERIAL_SESSION)) return CKR_SESSION_PARALLEL_NOT_SUPPORTED;
     if (!session) return CKR_ARGUMENTS_BAD;
     if (opened) return CKR_SESSION_COUNT;
-    opened=1; *session=1; return CKR_OK;
+    opened=1;
+    *session=++current_session;
+    ++current_key;
+    return CKR_OK;
 }
 static CK_RV close_session(CK_SESSION_HANDLE session) {
-    if (!opened || session != 1) return CKR_SESSION_HANDLE_INVALID;
+    if (!opened || session != current_session) return CKR_SESSION_HANDLE_INVALID;
     opened=logged_in=active=find_active=find_pending=0; return CKR_OK;
 }
 static CK_RV login(CK_SESSION_HANDLE session, CK_USER_TYPE user, CK_UTF8CHAR *pin, CK_ULONG length) {
-    if (!opened || session != 1) return CKR_SESSION_HANDLE_INVALID;
+    if (!opened || session != current_session) return CKR_SESSION_HANDLE_INVALID;
     if (user != CKU_USER) return CKR_USER_TYPE_INVALID;
     if (logged_in) return CKR_USER_ALREADY_LOGGED_IN;
     if (length != 4 || !pin || memcmp(pin,"1234",4)) return CKR_PIN_INCORRECT;
     logged_in=1; return CKR_OK;
 }
 static CK_RV logout(CK_SESSION_HANDLE session) {
-    if (!opened || session != 1) return CKR_SESSION_HANDLE_INVALID;
+    if (!opened || session != current_session) return CKR_SESSION_HANDLE_INVALID;
     if (!logged_in) return CKR_USER_NOT_LOGGED_IN;
     logged_in=active=find_active=find_pending=0; return CKR_OK;
 }
 static CK_RV find_init(CK_SESSION_HANDLE session, CK_ATTRIBUTE *attrs, CK_ULONG count) {
-    if (!opened || session != 1) return CKR_SESSION_HANDLE_INVALID;
+    if (!opened || session != current_session) return CKR_SESSION_HANDLE_INVALID;
     if (find_active) return CKR_OPERATION_ACTIVE;
     if (count && !attrs) return CKR_ARGUMENTS_BAD;
     find_pending=logged_in;
@@ -189,23 +222,23 @@ static CK_RV find_init(CK_SESSION_HANDLE session, CK_ATTRIBUTE *attrs, CK_ULONG 
     return CKR_OK;
 }
 static CK_RV find_objects(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE *objects, CK_ULONG max, CK_ULONG *count) {
-    if (!opened || session!=1) return CKR_SESSION_HANDLE_INVALID;
+    if (!opened || session!=current_session) return CKR_SESSION_HANDLE_INVALID;
     if (!find_active) return CKR_OPERATION_NOT_INITIALIZED;
     if (!count || (max && !objects)) return CKR_ARGUMENTS_BAD;
     *count=0;
-    if (max && find_pending) {objects[0]=1;*count=1;find_pending=0;}
+    if (max && find_pending) {objects[0]=current_key;*count=1;find_pending=0;}
     return CKR_OK;
 }
 static CK_RV find_final(CK_SESSION_HANDLE session) {
-    if (!opened || session!=1) return CKR_SESSION_HANDLE_INVALID;
+    if (!opened || session!=current_session) return CKR_SESSION_HANDLE_INVALID;
     if (!find_active) return CKR_OPERATION_NOT_INITIALIZED;
     find_active=find_pending=0;
     return CKR_OK;
 }
 static CK_RV attributes(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE object, CK_ATTRIBUTE *attrs, CK_ULONG count) {
     CK_RV status=CKR_OK;
-    if (!opened || session!=1) return CKR_SESSION_HANDLE_INVALID;
-    if (object!=1 || !logged_in) return CKR_OBJECT_HANDLE_INVALID;
+    if (!opened || session!=current_session) return CKR_SESSION_HANDLE_INVALID;
+    if (object!=current_key || !logged_in) return CKR_OBJECT_HANDLE_INVALID;
     if (count && !attrs) return CKR_ARGUMENTS_BAD;
     for (CK_ULONG i=0;i<count;i++) {
         CK_OBJECT_CLASS kind=CKO_PRIVATE_KEY;
@@ -240,16 +273,19 @@ static CK_RV attributes(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE object, CK_A
     return status;
 }
 static CK_RV sign_init(CK_SESSION_HANDLE session, CK_MECHANISM *mechanism, CK_OBJECT_HANDLE key) {
-    if (!opened || session != 1) return CKR_SESSION_HANDLE_INVALID;
+    if (!opened || session != current_session) return CKR_SESSION_HANDLE_INVALID;
     if (!logged_in) return CKR_USER_NOT_LOGGED_IN;
     if (active) return CKR_OPERATION_ACTIVE;
     if (!mechanism || mechanism->mechanism != TEST_MECHANISM) return CKR_MECHANISM_INVALID;
     if (mechanism->pParameter || mechanism->ulParameterLen) return CKR_MECHANISM_PARAM_INVALID;
-    if (key != 1) return CKR_KEY_HANDLE_INVALID;
+    if (key != current_key) return CKR_KEY_HANDLE_INVALID;
     active=1; return CKR_OK;
 }
 static CK_RV sign_digest(CK_SESSION_HANDLE session, CK_BYTE *digest, CK_ULONG length, CK_BYTE *signature, CK_ULONG *size) {
-    if (!opened || session != 1) return CKR_SESSION_HANDLE_INVALID;
+#ifdef OZMST_REMOVAL
+    if (absent && session == current_session) return CKR_DEVICE_REMOVED;
+#endif
+    if (!opened || session != current_session) return CKR_SESSION_HANDLE_INVALID;
     if (!active) return CKR_OPERATION_NOT_INITIALIZED;
     if (!size || !digest || length != 32) { active=0; return CKR_DATA_LEN_RANGE; }
     if (!signature) { *size=64; return CKR_OK; }

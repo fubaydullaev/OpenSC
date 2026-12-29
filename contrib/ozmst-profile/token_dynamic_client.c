@@ -107,6 +107,8 @@ int main(int argc,char **argv) {
     scalar[31]=3;
     CK_FUNCTION_LIST *api; CK_ULONG size=0; CK_SLOT_ID slot; CK_SESSION_HANDLE session;
     CK_MECHANISM mech={CKM_VENDOR_DEFINED|0x4f5a,NULL,0};
+    typedef CK_RV (*presence_fn)(CK_BBOOL);
+    presence_fn presence=(presence_fn)GetProcAddress(module,"OzmstFixturePresent");
     CHECK(get_list(&api),CKR_OK);
     for(int cycle=0;cycle<2;cycle++){
         CHECK(api->C_Initialize(NULL),CKR_OK);
@@ -136,6 +138,34 @@ int main(int argc,char **argv) {
         CHECK(api->C_SignInit(session,&mech,key),CKR_OK);
         CHECK(api->C_Sign(session,v[10],32,NULL,&size),CKR_OK);
         if(size!=64)return 1;
+        if(presence) {
+            CK_SESSION_HANDLE old=session;
+            CK_OBJECT_HANDLE old_key=key;
+            unsigned char untouched[64]={0};
+            memset(signature,0,sizeof(signature));
+            CHECK(presence(CK_FALSE),CKR_OK);
+            CHECK(api->C_Sign(old,v[10],32,signature,&size),CKR_DEVICE_REMOVED);
+            if(memcmp(signature,untouched,sizeof(signature)) || size!=64)return 1;
+            CHECK(select_signer(api,mech.mechanism,&slot),CKR_TOKEN_NOT_PRESENT);
+            CHECK(api->C_OpenSession(slot,CKF_SERIAL_SESSION,NULL,NULL,&session),CKR_TOKEN_NOT_PRESENT);
+            CHECK(presence(CK_TRUE),CKR_OK);
+            CHECK(select_signer(api,mech.mechanism,&slot),CKR_OK);
+            CHECK(api->C_OpenSession(slot,CKF_SERIAL_SESSION,NULL,NULL,&session),CKR_OK);
+            CHECK(api->C_Sign(old,v[10],32,signature,&size),CKR_SESSION_HANDLE_INVALID);
+            CHECK(api->C_CloseSession(old),CKR_SESSION_HANDLE_INVALID);
+            CHECK(api->C_SignInit(session,&mech,old_key),CKR_USER_NOT_LOGGED_IN);
+            CHECK(api->C_Login(session,CKU_USER,(CK_UTF8CHAR *)"1234",4),CKR_OK);
+            CHECK(api->C_Sign(session,v[10],32,signature,&size),CKR_OPERATION_NOT_INITIALIZED);
+            CHECK(api->C_SignInit(session,&mech,old_key),CKR_KEY_HANDLE_INVALID);
+            CHECK(api->C_FindObjectsInit(session,filter,2),CKR_OK);
+            CHECK(api->C_FindObjects(session,&key,1,&found),CKR_OK);
+            CHECK(api->C_FindObjectsFinal(session),CKR_OK);
+            if(found!=1 || key==old_key)return 1;
+            CHECK(api->C_SignInit(session,&mech,key),CKR_OK);
+            CHECK(api->C_Sign(session,v[10],32,NULL,&size),CKR_OK);
+            if(size!=64)return 1;
+            puts("Reinserted synthetic signer with fresh session and object");
+        }
         size=1;
         CHECK(api->C_Sign(session,v[10],32,signature,&size),CKR_BUFFER_TOO_SMALL);
         CHECK(api->C_Sign(session,v[10],32,signature,&size),CKR_OK);

@@ -452,8 +452,15 @@ and does not authenticate arbitrary DLLs.
 
 Slot and mechanism enumeration allow four attempts for list growth.
 The client checks signing capability and requires exactly one matching
-slot before opening a session. The seven cases cover one token, changing
+slot before opening a session. The eight cases cover one token, changing
 slot count with unrelated and unavailable devices, two signers, verify-only
 mechanisms, no slots, persistent churn and a device failure after a match.
 Successful cases verify two signatures each independently. These fixtures
 provide no evidence about a vendor mechanism number or physical device.
+
+The reinsertion case uses a fixture-only presence hook after the signing
+length query. The disconnected call must return CKR_DEVICE_REMOVED
+without writing a signature. After reinsertion the old session and key
+handles fail, login is required again and no prior signing operation is
+active. Each of two cycles discovers the key again and verifies the new
+signature independently. Only the synthetic module exposes the hook.

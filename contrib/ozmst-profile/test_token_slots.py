@@ -20,6 +20,7 @@ def main():
     gcc = ["gcc", "-std=c99", "-I" + str(args.include.resolve(strict=True))]
     cases = {
         "single": ([], None),
+        "reinsertion": (["REMOVAL"], None),
         "multiple": (["MULTI_SLOT"], None),
         "ambiguous": (["MULTI_SLOT", "AMBIGUOUS"], 0x07),
         "verify-only": (["MULTI_SLOT", "VERIFY_ONLY"], 0x70),
@@ -38,8 +39,9 @@ def main():
                                   HERE / "token_sign_fixture.c", library, "-o", module],
                            check=True, env=env)
             if expected is None:
+                extra = ["--expect-removal"] if "REMOVAL" in flags else []
                 subprocess.run([sys.executable, "-B", HERE / "test_token_dynamic.py",
-                                "--client", client, "--module", module],
+                                "--client", client, "--module", module, *extra],
                                env=env, check=True, timeout=30)
             else:
                 run = subprocess.run([client, module, HERE / "multi-cases.vec"],
